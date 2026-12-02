@@ -1,0 +1,9 @@
+<Solution>
+  <Project Path="XlsxGrid.Core/XlsxGrid.Core.csproj" />
+  <Project Path="XlsxGrid.SampleApp/XlsxGrid.SampleApp.csproj">
+    <Platform Project="x64" />
+  </Project>
+  <Project Path="XlsxGrid.WinUI/XlsxGrid.WinUI.csproj">
+    <Platform Project="x64" />
+  </Project>
+</Solution>
