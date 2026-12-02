@@ -1,0 +1,25 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
+  <metadata>
+    <id>XlsxGrid.Core</id>
+    <version>0.1.0-preview.1</version>
+    <title>XlsxGrid.Core</title>
+    <authors>jpb</authors>
+    <description>XLSX document model, reader/writer, editing and undo/redo. Foundation for the XlsxGrid WinUI 3 control.</description>
+    <tags>docx word openxml richedit editor document</tags>
+    <!-- Placeholder: change to the license you actually want before publishing. -->
+    <license type="expression">MIT</license>
+    <readme>README.md</readme>
+    <projectUrl>https://example.com/XlsxGrid</projectUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <dependencies>
+      <group targetFramework="net8.0">
+        <dependency id="DocumentFormat.OpenXml" version="[3.3.0,4.0.0)" />
+      </group>
+    </dependencies>
+  </metadata>
+  <files>
+    <file src="bin\Release\net8.0\XlsxGrid.Core.dll" target="lib\net8.0\" />
+    <file src="..\README.md" target="" />
+  </files>
+</package>

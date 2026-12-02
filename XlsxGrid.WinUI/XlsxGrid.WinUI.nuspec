@@ -1,0 +1,28 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
+  <metadata>
+    <id>XlsxGrid.WinUI</id>
+    <version>0.1.0-preview.1</version>
+    <title>XlsxGrid.WinUI</title>
+    <authors>jpb</authors>
+    <description>XLSX viewer/editor control for WinUI 3 / Windows App SDK, rendered with Win2D.</description>
+    <tags>docx word winui winui3 windowsappsdk richeditbox editor control</tags>
+    <!-- Placeholder: change to the license you actually want before publishing. -->
+    <license type="expression">MIT</license>
+    <readme>README.md</readme>
+    <projectUrl>https://example.com/XlsxGrid</projectUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <dependencies>
+      <group targetFramework="net8.0-windows10.0.19041">
+        <!-- Keep the Core version in sync with XlsxGrid.Core.nuspec. -->
+        <dependency id="XlsxGrid.Core" version="[0.1.0-preview.1]" />
+        <dependency id="Microsoft.WindowsAppSDK" version="1.8.260921001" />
+        <dependency id="Microsoft.Graphics.Win2D" version="1.3.0" />
+      </group>
+    </dependencies>
+  </metadata>
+  <files>
+    <file src="bin\Release\net8.0-windows10.0.19041.0\XlsxGrid.WinUI.dll" target="lib\net8.0-windows10.0.19041\" />
+    <file src="..\README.md" target="" />
+  </files>
+</package>
