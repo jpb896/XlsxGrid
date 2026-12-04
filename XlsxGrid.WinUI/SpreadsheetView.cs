@@ -156,7 +156,7 @@ public sealed class SpreadsheetView : UserControl
         // (system setting, app RequestedTheme, or this control's RequestedTheme).
         Loaded += OnLoaded;
         ActualThemeChanged += (_, _) =>
-            DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, RefreshTheme);
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, RefreshTheme);
 
         RebuildColumns();
         RebuildTabs();
