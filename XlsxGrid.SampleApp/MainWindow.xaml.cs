@@ -18,7 +18,29 @@ public sealed partial class MainWindow : Window
         Sheet.ActiveSheetChanged += (_, _) => UpdateStatus();
         Sheet.ContentChanged += (_, _) => UpdateStatus();
 
+        // Hooked here (not in XAML) so nothing fires while the toolbar is still being created.
+        ThemeBox.SelectionChanged += (_, _) => ApplyTheme();
+        GridOnlyBox.Click += (_, _) => ApplyTheme();
+
         LoadSampleWorkbook();
+    }
+
+    /// <summary>
+    /// "System" follows Windows/app theme. Light/Dark are applied either to the whole window or, with
+    /// "Grid only", just to the SpreadsheetView through its RequestedTheme.
+    /// </summary>
+    private void ApplyTheme()
+    {
+        var theme = ThemeBox.SelectedIndex switch
+        {
+            1 => ElementTheme.Light,
+            2 => ElementTheme.Dark,
+            _ => ElementTheme.Default,
+        };
+        bool gridOnly = GridOnlyBox.IsChecked == true;
+
+        Root.RequestedTheme = gridOnly ? ElementTheme.Default : theme;
+        Sheet.RequestedTheme = gridOnly ? theme : ElementTheme.Default;
     }
 
     // ---- Toolbar handlers ----

@@ -5,7 +5,9 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Dispatching;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Foundation;
 using Windows.Storage;
@@ -22,21 +24,23 @@ namespace XlsxGrid.WinUI;
 public sealed class SpreadsheetView : UserControl
 {
     // ---- Metrics (DIPs) ----
-    private const double RowHeaderWidth = 50;
-    private const double ColumnHeaderHeight = 22;
-    private const double RowHeight = 20;
-    private const double CharWidth = 7;
-    private const double DefaultColumnWidth = 64;
+    private const double RowHeaderWidth = 56;
+    private const double ColumnHeaderHeight = 28;
+    private const double RowHeight = 24;
+    private const double CharWidth = 8;            // Excel width units -> DIPs (14px body text)
+    private const double DefaultColumnWidth = 72;  // ~8.43 characters
 
-    // ---- Palette (light theme only in v1) ----
-    private static readonly Color PaperColor = Color.FromArgb(255, 255, 255, 255);
-    private static readonly Color GridColor = Color.FromArgb(255, 218, 220, 224);
-    private static readonly Color HeaderColor = Color.FromArgb(255, 243, 243, 243);
-    private static readonly Color HeaderSelectedColor = Color.FromArgb(255, 211, 232, 220);
-    private static readonly Color HeaderTextColor = Color.FromArgb(255, 80, 80, 80);
-    private static readonly Color TextColor = Color.FromArgb(255, 0, 0, 0);
-    private static readonly Color AccentColor = Color.FromArgb(255, 16, 110, 62);
-    private static readonly Color SelectionFill = Color.FromArgb(36, 16, 110, 62);
+    // ---- Palette: resolved from the Fluent theme (see the Theme region) ----
+    private SpreadsheetPalette _palette = SpreadsheetPalette.Light;
+    private SpreadsheetPalette? _customPalette;
+    private Color PaperColor => _palette.Paper;
+    private Color GridColor => _palette.Grid;
+    private Color HeaderColor => _palette.Header;
+    private Color HeaderSelectedColor => _palette.HeaderSelected;
+    private Color HeaderTextColor => _palette.HeaderText;
+    private Color TextColor => _palette.Text;
+    private Color AccentColor => _palette.Accent;
+    private Color SelectionFill => _palette.SelectionFill;
 
     private enum Zone { Corner, ColumnHeader, RowHeader, Cell }
     private readonly record struct Hit(Zone Zone, int Row, int Col);
@@ -46,7 +50,15 @@ public sealed class SpreadsheetView : UserControl
     private readonly ScrollBar _vBar = new() { Orientation = Orientation.Vertical, SmallChange = RowHeight, IsTabStop = false };
     private readonly ScrollBar _hBar = new() { Orientation = Orientation.Horizontal, SmallChange = DefaultColumnWidth, IsTabStop = false };
     private readonly TextBox _editor;
-    private readonly StackPanel _tabs = new() { Orientation = Orientation.Horizontal };
+    private readonly SelectorBar _tabs = new();
+    private readonly Border _tabBar = new() { Padding = new Thickness(4, 2, 4, 2) };
+    private bool _updatingTabs;
+
+    // Invisible elements whose Background is a {ThemeResource ...}; reading their brushes gives us the
+    // current Fluent colors for this control's theme (including RequestedTheme and the system accent).
+    private readonly Grid _probes = new() { Width = 0, Height = 0, Opacity = 0, IsHitTestVisible = false };
+    private readonly Dictionary<string, Border> _probeMap = new();
+    private bool _probesBuilt;
 
     private readonly CanvasTextFormat _fmtLeft = MakeFormat(CanvasHorizontalAlignment.Left);
     private readonly CanvasTextFormat _fmtRight = MakeFormat(CanvasHorizontalAlignment.Right);
@@ -79,7 +91,7 @@ public sealed class SpreadsheetView : UserControl
             VerticalAlignment = VerticalAlignment.Top,
             MinHeight = 0,
             Padding = new Thickness(3, 0, 3, 0),
-            FontSize = 13,
+            FontSize = 14,
             BorderThickness = new Thickness(2),
             BorderBrush = new SolidColorBrush(AccentColor),
             AcceptsReturn = false,
@@ -97,7 +109,8 @@ public sealed class SpreadsheetView : UserControl
         Grid.SetRow(_vBar, 0); Grid.SetColumn(_vBar, 1);
         Grid.SetRow(_hBar, 1); Grid.SetColumn(_hBar, 0);
 
-        var tabScroller = new ScrollViewer
+        // Sheet tabs: a Fluent SelectorBar on a themed strip.
+        _tabBar.Child = new ScrollViewer
         {
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
             VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
@@ -105,15 +118,16 @@ public sealed class SpreadsheetView : UserControl
             VerticalScrollMode = ScrollMode.Disabled,
             Content = _tabs,
         };
-        Grid.SetRow(tabScroller, 2);
-        Grid.SetColumn(tabScroller, 0);
-        Grid.SetColumnSpan(tabScroller, 2);
+        Grid.SetRow(_tabBar, 2);
+        Grid.SetColumn(_tabBar, 0);
+        Grid.SetColumnSpan(_tabBar, 2);
 
         root.Children.Add(_canvas);
         root.Children.Add(_editor);
         root.Children.Add(_vBar);
         root.Children.Add(_hBar);
-        root.Children.Add(tabScroller);
+        root.Children.Add(_tabBar);
+        root.Children.Add(_probes);
         Content = root;
 
         _canvas.Draw += OnDraw;
@@ -136,6 +150,13 @@ public sealed class SpreadsheetView : UserControl
         CharacterReceived += OnCharacterReceived;
         _editor.KeyDown += OnEditorKeyDown;
         _editor.LostFocus += (_, _) => CommitEdit(false);
+        _tabs.SelectionChanged += OnTabSelectionChanged;
+
+        // Theme: build probes once we're in the visual tree, then re-resolve whenever the theme flips
+        // (system setting, app RequestedTheme, or this control's RequestedTheme).
+        Loaded += OnLoaded;
+        ActualThemeChanged += (_, _) =>
+            DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, RefreshTheme);
 
         RebuildColumns();
         RebuildTabs();
@@ -400,40 +421,29 @@ public sealed class SpreadsheetView : UserControl
 
     private void RebuildTabs()
     {
-        _tabs.Children.Clear();
-        if (_workbook == null) return;
-
-        for (int i = 0; i < _workbook.Sheets.Count; i++)
-        {
-            int index = i;
-            var button = new Button
-            {
-                Content = _workbook.Sheets[i].Name,
-                Padding = new Thickness(14, 4, 14, 4),
-                CornerRadius = new CornerRadius(0),
-                IsTabStop = false,
-            };
-            button.Click += (_, _) =>
-            {
-                SetActiveSheet(index);
-                Focus(FocusState.Programmatic);
-            };
-            _tabs.Children.Add(button);
-        }
+        _updatingTabs = true;
+        _tabs.Items.Clear();
+        if (_workbook != null)
+            foreach (var sheet in _workbook.Sheets)
+                _tabs.Items.Add(new SelectorBarItem { Text = sheet.Name });
+        _updatingTabs = false;
         UpdateTabHighlight();
     }
 
     private void UpdateTabHighlight()
     {
-        for (int i = 0; i < _tabs.Children.Count; i++)
-        {
-            if (_tabs.Children[i] is Button b)
-            {
-                bool active = i == _sheetIndex;
-                b.Background = new SolidColorBrush(active ? HeaderSelectedColor : Color.FromArgb(0, 0, 0, 0));
-                b.FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
-            }
-        }
+        _updatingTabs = true;
+        _tabs.SelectedItem = (uint)_sheetIndex < (uint)_tabs.Items.Count ? _tabs.Items[_sheetIndex] : null;
+        _updatingTabs = false;
+    }
+
+    private void OnTabSelectionChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs e)
+    {
+        if (_updatingTabs) return;
+        int index = sender.Items.IndexOf(sender.SelectedItem);
+        if (index < 0 || index == _sheetIndex) return;
+        SetActiveSheet(index);
+        Focus(FocusState.Programmatic);
     }
 
     private void OnCellChanged(object? sender, CellChangedEventArgs e)
@@ -455,10 +465,101 @@ public sealed class SpreadsheetView : UserControl
     //  Drawing
     // =====================================================================
 
+    // =====================================================================
+    //  Theme
+    // =====================================================================
+
+    // Fluent (WinUI 3) theme tokens we read. Anything that fails to resolve falls back to SpreadsheetPalette.Light/Dark.
+    private static readonly string[] ProbeKeys =
+    {
+        "TextFillColorPrimaryBrush",
+        "TextFillColorSecondaryBrush",
+        "AccentFillColorDefaultBrush",
+        "SolidBackgroundFillColorTertiaryBrush",
+        "SolidBackgroundFillColorSecondaryBrush",
+    };
+
+    /// <summary>
+    /// Overrides the theme-derived colors. Set to null to follow the Fluent theme again.
+    /// To switch between light and dark, set <c>RequestedTheme</c> on the control (or an ancestor):
+    /// <c>ElementTheme.Default</c> follows the app/system, <c>Light</c> and <c>Dark</c> force a theme.
+    /// </summary>
+    public SpreadsheetPalette? CustomPalette
+    {
+        get => _customPalette;
+        set
+        {
+            _customPalette = value;
+            RefreshTheme();
+        }
+    }
+
+    /// <summary>The palette currently used for drawing.</summary>
+    public SpreadsheetPalette Palette => _palette;
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        if (!_probesBuilt)
+        {
+            _probesBuilt = true;
+            foreach (var key in ProbeKeys)
+            {
+                try
+                {
+                    var probe = (Border)XamlReader.Load(
+                        $"<Border xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Background=\"{{ThemeResource {key}}}\"/>");
+                    _probes.Children.Add(probe);
+                    _probeMap[key] = probe;
+                }
+                catch
+                {
+                    // Unknown token on this Windows App SDK version: that color uses the built-in fallback.
+                }
+            }
+        }
+        RefreshTheme();
+    }
+
+    private void RefreshTheme()
+    {
+        _palette = ResolvePalette();
+        _editor.BorderBrush = new SolidColorBrush(_palette.Accent);
+        _tabBar.Background = new SolidColorBrush(_palette.Header);
+        _canvas.Invalidate();
+    }
+
+    private SpreadsheetPalette ResolvePalette()
+    {
+        if (_customPalette != null) return _customPalette;
+
+        var fallback = ActualTheme == ElementTheme.Dark ? SpreadsheetPalette.Dark : SpreadsheetPalette.Light;
+        var text = ReadToken("TextFillColorPrimaryBrush", fallback.Text);
+        var accent = ReadToken("AccentFillColorDefaultBrush", fallback.Accent);
+
+        return new SpreadsheetPalette(
+            Paper: ReadToken("SolidBackgroundFillColorTertiaryBrush", fallback.Paper),
+            Grid: WithAlpha(text, 36),
+            Header: ReadToken("SolidBackgroundFillColorSecondaryBrush", fallback.Header),
+            HeaderText: ReadToken("TextFillColorSecondaryBrush", fallback.HeaderText),
+            HeaderSelected: WithAlpha(accent, 70),
+            Text: text,
+            Accent: accent,
+            SelectionFill: WithAlpha(accent, 40));
+    }
+
+    private Color ReadToken(string key, Color fallback) =>
+        _probeMap.TryGetValue(key, out var probe) && probe.Background is SolidColorBrush brush ? brush.Color : fallback;
+
+    private static Color WithAlpha(Color c, byte alpha) => Color.FromArgb(alpha, c.R, c.G, c.B);
+
+    // =====================================================================
+    //  Drawing helpers
+    // =====================================================================
+
     private static CanvasTextFormat MakeFormat(CanvasHorizontalAlignment h) => new()
     {
-        FontFamily = "Segoe UI",
-        FontSize = 13,
+        FontFamily = "Segoe UI Variable Text", // Windows 11 system font; falls back to Segoe UI on Windows 10
+        FontSize = 14,
         HorizontalAlignment = h,
         VerticalAlignment = CanvasVerticalAlignment.Center,
         WordWrapping = CanvasWordWrapping.NoWrap,

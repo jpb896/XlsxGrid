@@ -20,6 +20,7 @@
   </metadata>
   <files>
     <file src="bin\Release\net8.0\XlsxGrid.Core.dll" target="lib\net8.0\" />
+    <file src="bin\Release\net8.0\XlsxGrid.Core.xml" target="lib\net8.0\" />
     <file src="..\README.md" target="" />
   </files>
 </package>

@@ -53,6 +53,26 @@ var wb = Workbook.Load("old.xls");
 wb.SaveXlsx("new.xlsx");
 ```
 
+## Theming
+
+`SpreadsheetView` follows the Fluent theme automatically: dark on a dark theme, light on a light theme,
+with the user's Windows accent color for selection. Colors are read from WinUI theme tokens
+(`TextFillColorPrimaryBrush`, `AccentFillColorDefaultBrush`, `SolidBackgroundFillColor*Brush`), so they
+update live when the system or app theme changes. The scroll bars, cell editor and sheet tabs
+(`SelectorBar`) are stock Fluent controls and theme themselves.
+
+```csharp
+sheet.RequestedTheme = ElementTheme.Dark;      // force dark (Light = force light, Default = follow app/system)
+rootGrid.RequestedTheme = ElementTheme.Light;  // or set it on any ancestor
+
+// Full control over colors; null goes back to the theme-derived palette.
+sheet.CustomPalette = SpreadsheetPalette.Dark with { Accent = Colors.OrangeRed };
+```
+
+The sample app has a theme picker (System / Light / Dark) and a "Grid only" checkbox that applies the
+choice to the spreadsheet control alone. Window chrome (title bar) follows the system theme, not the
+app's `RequestedTheme`; set `AppWindow.TitleBar` colors if you want it to match.
+
 ## Keyboard / mouse
 
 Arrows, Shift+arrows, Tab/Shift+Tab, Enter/Shift+Enter, Home/End, Ctrl+Home/End, PageUp/Down,
@@ -71,7 +91,7 @@ Ctrl+A/C/X/V/Z/Y, mouse wheel (Shift = horizontal), click row/column headers to 
 - Shared-formula child cells keep their value but lose the formula.
 - Row heights, hidden rows, freeze panes, column resizing by mouse: not implemented.
 - XLS: BIFF8 only (Excel 97-2003). BIFF5 and password-protected files throw `NotSupportedException`.
-- Light theme only. The Win2D canvas is not yet removed from the visual tree on unload
+- The Win2D canvas is not yet removed from the visual tree on unload
   (`CanvasControl.RemoveFromVisualTree()`), which Win2D recommends to avoid leaks.
 
 ## Status

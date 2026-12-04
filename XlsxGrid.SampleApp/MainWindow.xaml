@@ -4,7 +4,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:xg="using:XlsxGrid.WinUI">
 
-    <Grid>
+    <Grid x:Name="Root" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
@@ -20,6 +20,13 @@
             <Button Content="Redo" Click="OnRedo" />
             <ToggleButton x:Name="ReadOnlyToggle" Content="Read only" Click="OnReadOnlyToggled" />
             <TextBox x:Name="AddressBox" Width="90" IsReadOnly="True" VerticalAlignment="Center" />
+            <ComboBox x:Name="ThemeBox" PlaceholderText="Theme" SelectedIndex="0" Width="130" VerticalAlignment="Center">
+                <ComboBoxItem Content="Theme: System" />
+                <ComboBoxItem Content="Theme: Light" />
+                <ComboBoxItem Content="Theme: Dark" />
+            </ComboBox>
+            <CheckBox x:Name="GridOnlyBox" Content="Grid only" MinWidth="0" VerticalAlignment="Center"
+                      ToolTipService.ToolTip="Apply the theme to the spreadsheet control only (sets its RequestedTheme)" />
         </StackPanel>
 
         <xg:SpreadsheetView x:Name="Sheet" Grid.Row="1" />
