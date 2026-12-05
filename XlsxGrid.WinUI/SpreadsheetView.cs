@@ -1,18 +1,23 @@
+using System.Numerics;
 using Microsoft.Graphics.Canvas.Text;
 using Microsoft.Graphics.Canvas.UI.Xaml;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Dispatching;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Foundation;
 using Windows.Storage;
 using Windows.System;
 using Windows.UI;
+using Windows.UI.ViewManagement;
 using XlsxGrid.IO;
 
 namespace XlsxGrid.WinUI;
@@ -20,19 +25,31 @@ namespace XlsxGrid.WinUI;
 /// <summary>
 /// A spreadsheet viewer/editor for XLS and XLSX files. Fully custom-drawn (Win2D), virtualized to
 /// Excel's 1,048,576 x 16,384 grid, with multiple sheets, selection, in-cell editing, clipboard and undo.
+/// Follows the Fluent design guidelines: theme and high contrast aware, system text scaling,
+/// keyboard focus visuals, a UI Automation peer, a context menu, touch panning and rounded geometry.
 /// </summary>
 public sealed class SpreadsheetView : UserControl
 {
-    // ---- Metrics (DIPs) ----
-    private const double RowHeaderWidth = 56;
-    private const double ColumnHeaderHeight = 28;
-    private const double RowHeight = 24;
-    private const double CharWidth = 8;            // Excel width units -> DIPs (14px body text)
-    private const double DefaultColumnWidth = 72;  // ~8.43 characters
+    // ---- Base metrics (effective pixels at 100% text scale) ----
+    private const double BaseRowHeaderWidth = 56;
+    private const double BaseCharWidth = 8;        // Excel width unit -> epx (14 epx body text)
+    private const double BaseColumnWidth = 72;     // ~8.43 characters
+    private const double BaseFontSize = 14;        // Fluent "Body" (14/20)
+    private const double ColumnHeaderExtra = 4;    // column header = row height + 4
+
+    private double _scale = 1.0;                   // system text scale factor, 1.0 - 2.25
+    private SpreadsheetDensity _density = SpreadsheetDensity.Compact;
+
+    private double RowHeight => Math.Ceiling((_density == SpreadsheetDensity.Standard ? 32 : 24) * _scale);
+    private double ColumnHeaderHeight => RowHeight + ColumnHeaderExtra;
+    private double RowHeaderWidth => Math.Ceiling(BaseRowHeaderWidth * _scale);
+    private double CharWidth => BaseCharWidth * _scale;
+    private double DefaultColumnWidth => Math.Round(BaseColumnWidth * _scale);
 
     // ---- Palette: resolved from the Fluent theme (see the Theme region) ----
     private SpreadsheetPalette _palette = SpreadsheetPalette.Light;
     private SpreadsheetPalette? _customPalette;
+    private bool _highContrast;
     private Color PaperColor => _palette.Paper;
     private Color GridColor => _palette.Grid;
     private Color HeaderColor => _palette.Header;
@@ -41,46 +58,68 @@ public sealed class SpreadsheetView : UserControl
     private Color TextColor => _palette.Text;
     private Color AccentColor => _palette.Accent;
     private Color SelectionFill => _palette.SelectionFill;
+    private Color SelectedTextColor => _palette.SelectedText ?? _palette.Text;
+    private Color FocusOuterColor => _palette.FocusOuter ?? DefaultPalette.FocusOuter!.Value;
+    private Color FocusInnerColor => _palette.FocusInner ?? DefaultPalette.FocusInner!.Value;
+    private Color FrameBorderColor => _palette.FrameBorder ?? DefaultPalette.FrameBorder!.Value;
+    private SpreadsheetPalette DefaultPalette => ActualTheme == ElementTheme.Dark ? SpreadsheetPalette.Dark : SpreadsheetPalette.Light;
 
     private enum Zone { Corner, ColumnHeader, RowHeader, Cell }
     private readonly record struct Hit(Zone Zone, int Row, int Col);
 
     // ---- Child elements ----
+    private readonly Border _frame = new() { BorderThickness = new Thickness(1) };
     private readonly CanvasControl _canvas = new();
-    private readonly ScrollBar _vBar = new() { Orientation = Orientation.Vertical, SmallChange = RowHeight, IsTabStop = false };
-    private readonly ScrollBar _hBar = new() { Orientation = Orientation.Horizontal, SmallChange = DefaultColumnWidth, IsTabStop = false };
+    private readonly ScrollBar _vBar = new() { Orientation = Orientation.Vertical, IsTabStop = false };
+    private readonly ScrollBar _hBar = new() { Orientation = Orientation.Horizontal, IsTabStop = false };
     private readonly TextBox _editor;
     private readonly SelectorBar _tabs = new();
     private readonly Border _tabBar = new() { Padding = new Thickness(4, 2, 4, 2) };
     private bool _updatingTabs;
 
-    // Invisible elements whose Background is a {ThemeResource ...}; reading their brushes gives us the
-    // current Fluent colors for this control's theme (including RequestedTheme and the system accent).
+    // Invisible elements whose properties are {ThemeResource ...}; reading them gives us the current Fluent
+    // colors and corner radius for this control's theme (including RequestedTheme and the system accent).
     private readonly Grid _probes = new() { Width = 0, Height = 0, Opacity = 0, IsHitTestVisible = false };
     private readonly Dictionary<string, Border> _probeMap = new();
     private bool _probesBuilt;
+    private CornerRadius _themeCornerRadius = new(4); // Fluent ControlCornerRadius
 
-    private readonly CanvasTextFormat _fmtLeft = MakeFormat(CanvasHorizontalAlignment.Left);
-    private readonly CanvasTextFormat _fmtRight = MakeFormat(CanvasHorizontalAlignment.Right);
-    private readonly CanvasTextFormat _fmtCenter = MakeFormat(CanvasHorizontalAlignment.Center);
+    // Context menu
+    private readonly MenuFlyout _menu;
+    private MenuFlyoutItem _miCut = null!, _miCopy = null!, _miPaste = null!, _miClear = null!,
+        _miSelectAll = null!, _miUndo = null!, _miRedo = null!;
+
+    // Text formats (rebuilt when the text scale changes)
+    private CanvasTextFormat _fmtLeft = null!, _fmtRight = null!, _fmtCenter = null!,
+        _fmtHeader = null!, _fmtHeaderSelected = null!;
+
+    // System settings
+    private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher;
+    private readonly UISettings _uiSettings = new();
+    private AccessibilitySettings? _accessibility;
+    private Microsoft.UI.System.ThemeSettings? _themeSettings;
 
     // ---- State ----
     private Workbook? _workbook;
     private int _sheetIndex;
     private readonly double[] _colX = new double[Worksheet.MaxColumns + 1]; // prefix sums of column widths
+    private double _appliedRowHeight;
 
     // Selection: _active is the anchor/edit cell, _cursor is the moving corner, _sel the normalized rectangle.
     private int _activeRow, _activeCol, _cursorRow, _cursorCol;
     private CellRange _sel = new(0, 0, 0, 0);
     private bool _dragging;
+    private bool _keyboardMode;   // last input was the keyboard: show the focus ring
 
     private bool _editing;
     private int _editRow, _editCol;
 
     public SpreadsheetView()
     {
+        _dispatcher = DispatcherQueue;
+
         IsTabStop = true;
-        UseSystemFocusVisuals = false;
+        UseSystemFocusVisuals = false; // we draw our own Fluent focus ring on the active cell
         AllowFocusOnInteraction = true;
         XYFocusKeyboardNavigation = XYFocusKeyboardNavigationMode.Disabled;
 
@@ -91,11 +130,13 @@ public sealed class SpreadsheetView : UserControl
             VerticalAlignment = VerticalAlignment.Top,
             MinHeight = 0,
             Padding = new Thickness(3, 0, 3, 0),
-            FontSize = 14,
+            FontSize = BaseFontSize,      // XAML applies the system text scale to this itself
+            CornerRadius = new CornerRadius(0), // it overlays a cell that touches its neighbours
             BorderThickness = new Thickness(2),
             BorderBrush = new SolidColorBrush(AccentColor),
             AcceptsReturn = false,
         };
+        AutomationProperties.SetName(_editor, "Cell editor");
 
         var root = new Grid();
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -110,6 +151,7 @@ public sealed class SpreadsheetView : UserControl
         Grid.SetRow(_hBar, 1); Grid.SetColumn(_hBar, 0);
 
         // Sheet tabs: a Fluent SelectorBar on a themed strip.
+        AutomationProperties.SetName(_tabs, "Sheets");
         _tabBar.Child = new ScrollViewer
         {
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -128,7 +170,12 @@ public sealed class SpreadsheetView : UserControl
         root.Children.Add(_hBar);
         root.Children.Add(_tabBar);
         root.Children.Add(_probes);
-        Content = root;
+
+        // Rounded frame: Fluent uses ControlCornerRadius (4 epx) for in-page controls. The cells inside stay square.
+        _frame.Child = root;
+        Content = _frame;
+        _frame.SizeChanged += (_, _) => UpdateRoundedClip();
+        RegisterPropertyChangedCallback(CornerRadiusProperty, (_, _) => ApplyFrame());
 
         _canvas.Draw += OnDraw;
         _canvas.SizeChanged += (_, _) => UpdateScrollBars();
@@ -143,23 +190,41 @@ public sealed class SpreadsheetView : UserControl
             if (hit.Zone == Zone.Cell) BeginEdit(null);
         };
 
+        // Touch and pen pan the grid (mouse never raises manipulation events).
+        _canvas.ManipulationMode = ManipulationModes.TranslateX | ManipulationModes.TranslateY | ManipulationModes.TranslateInertia;
+        _canvas.ManipulationDelta += OnManipulationDelta;
+
+        _menu = BuildContextMenu();
+        _canvas.ContextFlyout = _menu;
+        _canvas.ContextRequested += OnContextRequested;
+
         _vBar.ValueChanged += OnScroll;
         _hBar.ValueChanged += OnScroll;
 
         KeyDown += OnKeyDown;
         CharacterReceived += OnCharacterReceived;
+        GotFocus += (_, _) =>
+        {
+            if (FocusState == FocusState.Keyboard) _keyboardMode = true;
+            _canvas.Invalidate();
+        };
+        LostFocus += (_, _) => _canvas.Invalidate();
         _editor.KeyDown += OnEditorKeyDown;
         _editor.LostFocus += (_, _) => CommitEdit(false);
         _tabs.SelectionChanged += OnTabSelectionChanged;
 
-        // Theme: build probes once we're in the visual tree, then re-resolve whenever the theme flips
-        // (system setting, app RequestedTheme, or this control's RequestedTheme).
+        // Theme, text scale and high contrast: build probes once we're in the visual tree, listen to the
+        // system while loaded, and re-resolve whenever the theme flips (system, app or RequestedTheme).
         Loaded += OnLoaded;
-        ActualThemeChanged += (_, _) =>
-            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, RefreshTheme);
+        Unloaded += OnUnloaded;
+        ActualThemeChanged += (_, _) => _dispatcher.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, RefreshTheme);
 
+        UpdateTextScale();
+        RebuildFormats();
         RebuildColumns();
+        _appliedRowHeight = RowHeight;
         RebuildTabs();
+        ApplyFrame();
     }
 
     // =====================================================================
@@ -179,6 +244,21 @@ public sealed class SpreadsheetView : UserControl
 
     /// <summary>True after any edit since the workbook was loaded or last saved.</summary>
     public bool IsModified { get; private set; }
+
+    /// <summary>Row height: <see cref="SpreadsheetDensity.Compact"/> (24 epx, default) or Standard (32 epx, touch friendly).</summary>
+    public SpreadsheetDensity Density
+    {
+        get => _density;
+        set
+        {
+            if (_density == value) return;
+            _density = value;
+            ApplyMetrics();
+        }
+    }
+
+    /// <summary>True while a Windows high contrast theme is active.</summary>
+    public bool IsHighContrast => _highContrast;
 
     public Workbook? Workbook
     {
@@ -252,8 +332,17 @@ public sealed class SpreadsheetView : UserControl
         IsModified = false;
     }
 
-    public void Undo() => ApplyHistory(_workbook?.History.Undo());
-    public void Redo() => ApplyHistory(_workbook?.History.Redo());
+    public void Undo()
+    {
+        if (IsReadOnly) return;
+        ApplyHistory(_workbook?.History.Undo());
+    }
+
+    public void Redo()
+    {
+        if (IsReadOnly) return;
+        ApplyHistory(_workbook?.History.Redo());
+    }
 
     public void Copy()
     {
@@ -347,6 +436,35 @@ public sealed class SpreadsheetView : UserControl
         else if (right > _hBar.Value + viewW) _hBar.Value = right - viewW;
     }
 
+    // ---- Used by the UI Automation peer ----
+
+    internal string ActiveCellValueText
+    {
+        get
+        {
+            var cell = ActiveSheet?.GetCell(_activeRow, _activeCol);
+            return cell == null ? "" : CellText(cell, edit: true);
+        }
+    }
+
+    internal void SetActiveCellValueText(string text)
+    {
+        var ws = ActiveSheet;
+        if (ws == null || _workbook == null || IsReadOnly) return;
+        _workbook.History.Apply(ws, new[] { (_activeRow, _activeCol, ParseInput(text)) });
+    }
+
+    protected override AutomationPeer OnCreateAutomationPeer() => new SpreadsheetViewAutomationPeer(this);
+
+    private void NotifyAutomation()
+    {
+        if (!AutomationPeer.ListenerExists(AutomationEvents.PropertyChanged) &&
+            !AutomationPeer.ListenerExists(AutomationEvents.AutomationFocusChanged))
+            return;
+
+        (FrameworkElementAutomationPeer.FromElement(this) as SpreadsheetViewAutomationPeer)?.NotifyActiveCellChanged();
+    }
+
     // =====================================================================
     //  Sheets & layout
     // =====================================================================
@@ -382,7 +500,7 @@ public sealed class SpreadsheetView : UserControl
         _colX[Worksheet.MaxColumns] = x;
     }
 
-    private static double ColumnWidth(Worksheet? ws, int col)
+    private double ColumnWidth(Worksheet? ws, int col)
     {
         if (ws != null && ws.ColumnWidths.TryGetValue(col, out var chars))
             return chars <= 0 ? 0 : Math.Round(chars * CharWidth + 5);
@@ -394,15 +512,17 @@ public sealed class SpreadsheetView : UserControl
 
     private void UpdateScrollBars()
     {
-        double viewW = ViewWidth, viewH = ViewHeight;
+        double viewW = ViewWidth, viewH = ViewHeight, rowH = RowHeight, colW = DefaultColumnWidth;
 
-        _vBar.Maximum = Math.Max(0, Worksheet.MaxRows * RowHeight - viewH);
+        _vBar.SmallChange = rowH;
+        _vBar.Maximum = Math.Max(0, Worksheet.MaxRows * rowH - viewH);
         _vBar.ViewportSize = viewH;
-        _vBar.LargeChange = Math.Max(RowHeight, viewH - RowHeight);
+        _vBar.LargeChange = Math.Max(rowH, viewH - rowH);
 
+        _hBar.SmallChange = colW;
         _hBar.Maximum = Math.Max(0, _colX[Worksheet.MaxColumns] - viewW);
         _hBar.ViewportSize = viewW;
-        _hBar.LargeChange = Math.Max(DefaultColumnWidth, viewW - DefaultColumnWidth);
+        _hBar.LargeChange = Math.Max(colW, viewW - colW);
 
         _canvas.Invalidate();
     }
@@ -418,6 +538,43 @@ public sealed class SpreadsheetView : UserControl
         }
         return lo;
     }
+
+    /// <summary>Re-applies text scale / density: fonts, column widths and scroll positions (keeps the top-left cell).</summary>
+    private void ApplyMetrics()
+    {
+        double oldRowHeight = _appliedRowHeight > 0 ? _appliedRowHeight : RowHeight;
+        double topRows = _vBar.Value / oldRowHeight;
+        int leftCol = ColumnAt(_hBar.Value); // uses the old column positions
+
+        RebuildFormats();
+        RebuildColumns();
+        UpdateScrollBars();
+
+        _vBar.Value = Math.Min(topRows * RowHeight, _vBar.Maximum);
+        _hBar.Value = Math.Min(_colX[leftCol], _hBar.Maximum);
+        _appliedRowHeight = RowHeight;
+
+        if (_editing) PositionEditor();
+        _canvas.Invalidate();
+    }
+
+    /// <summary>Reads the system text scale. Returns true if it changed.</summary>
+    private bool UpdateTextScale()
+    {
+        double s;
+        try { s = Math.Clamp(_uiSettings.TextScaleFactor, 1.0, 2.25); }
+        catch { s = 1.0; }
+
+        if (Math.Abs(s - _scale) < 0.001) return false;
+        _scale = s;
+        return true;
+    }
+
+    private void OnTextScaleFactorChanged(UISettings sender, object args) =>
+        _dispatcher.TryEnqueue(() =>
+        {
+            if (UpdateTextScale()) ApplyMetrics();
+        });
 
     private void RebuildTabs()
     {
@@ -451,6 +608,7 @@ public sealed class SpreadsheetView : UserControl
         IsModified = true;
         _canvas.Invalidate();
         ContentChanged?.Invoke(this, EventArgs.Empty);
+        if (e.Row == _activeRow && e.Column == _activeCol && ReferenceEquals(sender, ActiveSheet)) NotifyAutomation();
     }
 
     private void ApplyHistory(Worksheet? affected)
@@ -462,11 +620,7 @@ public sealed class SpreadsheetView : UserControl
     }
 
     // =====================================================================
-    //  Drawing
-    // =====================================================================
-
-    // =====================================================================
-    //  Theme
+    //  Theme, high contrast and frame
     // =====================================================================
 
     // Fluent (WinUI 3) theme tokens we read. Anything that fails to resolve falls back to SpreadsheetPalette.Light/Dark.
@@ -477,12 +631,21 @@ public sealed class SpreadsheetView : UserControl
         "AccentFillColorDefaultBrush",
         "SolidBackgroundFillColorTertiaryBrush",
         "SolidBackgroundFillColorSecondaryBrush",
+        "CardStrokeColorDefaultBrush",
+        "FocusStrokeColorOuterBrush",
+        "FocusStrokeColorInnerBrush",
+        // High contrast pairs (window/window text, highlight/highlight text)
+        "SystemColorWindowColorBrush",
+        "SystemColorWindowTextColorBrush",
+        "SystemColorHighlightColorBrush",
+        "SystemColorHighlightTextColorBrush",
     };
 
     /// <summary>
     /// Overrides the theme-derived colors. Set to null to follow the Fluent theme again.
     /// To switch between light and dark, set <c>RequestedTheme</c> on the control (or an ancestor):
     /// <c>ElementTheme.Default</c> follows the app/system, <c>Light</c> and <c>Dark</c> force a theme.
+    /// A custom palette also applies in high contrast, so supply high-contrast-safe colors if you set one.
     /// </summary>
     public SpreadsheetPalette? CustomPalette
     {
@@ -499,52 +662,135 @@ public sealed class SpreadsheetView : UserControl
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
-        if (!_probesBuilt)
+        BuildProbes();
+        _uiSettings.TextScaleFactorChanged += OnTextScaleFactorChanged;
+        if (UpdateTextScale()) ApplyMetrics();
+        RefreshTheme();
+        ApplyFrame();
+    }
+
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
+        // Don't let system-wide event sources keep a removed control alive.
+        _uiSettings.TextScaleFactorChanged -= OnTextScaleFactorChanged;
+        if (_themeSettings != null)
         {
-            _probesBuilt = true;
-            foreach (var key in ProbeKeys)
+            _themeSettings.Changed -= OnThemeSettingsChanged;
+            _themeSettings = null;
+        }
+    }
+
+    private void BuildProbes()
+    {
+        if (_probesBuilt) return;
+        _probesBuilt = true;
+
+        foreach (var key in ProbeKeys)
+        {
+            try
             {
-                try
-                {
-                    var probe = (Border)XamlReader.Load(
-                        $"<Border xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Background=\"{{ThemeResource {key}}}\"/>");
-                    _probes.Children.Add(probe);
-                    _probeMap[key] = probe;
-                }
-                catch
-                {
-                    // Unknown token on this Windows App SDK version: that color uses the built-in fallback.
-                }
+                var probe = (Border)XamlReader.Load(
+                    $"<Border xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Background=\"{{ThemeResource {key}}}\"/>");
+                _probes.Children.Add(probe);
+                _probeMap[key] = probe;
+            }
+            catch
+            {
+                // Unknown token on this Windows App SDK version: that color uses the built-in fallback.
             }
         }
-        RefreshTheme();
+
+        try
+        {
+            var probe = (Border)XamlReader.Load(
+                "<Border xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" CornerRadius=\"{ThemeResource ControlCornerRadius}\"/>");
+            _probes.Children.Add(probe);
+            if (probe.CornerRadius.TopLeft > 0) _themeCornerRadius = probe.CornerRadius;
+        }
+        catch { /* keep the 4 epx default */ }
     }
 
     private void RefreshTheme()
     {
+        _highContrast = DetectHighContrast();
         _palette = ResolvePalette();
         _editor.BorderBrush = new SolidColorBrush(_palette.Accent);
         _tabBar.Background = new SolidColorBrush(_palette.Header);
+        _frame.BorderBrush = new SolidColorBrush(FrameBorderColor);
         _canvas.Invalidate();
     }
+
+    private bool DetectHighContrast()
+    {
+        // Per the Windows high contrast guidance: ThemeSettings.HighContrast (needs the window id).
+        try
+        {
+            if (_themeSettings == null && XamlRoot?.ContentIslandEnvironment is { } env)
+            {
+                _themeSettings = Microsoft.UI.System.ThemeSettings.CreateForWindowId(env.AppWindowId);
+                _themeSettings.Changed += OnThemeSettingsChanged;
+            }
+            if (_themeSettings != null) return _themeSettings.HighContrast;
+        }
+        catch { /* fall back to the older API below */ }
+
+        try
+        {
+            _accessibility ??= new AccessibilitySettings();
+            return _accessibility.HighContrast;
+        }
+        catch { return false; }
+    }
+
+    private void OnThemeSettingsChanged(Microsoft.UI.System.ThemeSettings sender, object args) =>
+        _dispatcher.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, RefreshTheme);
 
     private SpreadsheetPalette ResolvePalette()
     {
         if (_customPalette != null) return _customPalette;
 
-        var fallback = ActualTheme == ElementTheme.Dark ? SpreadsheetPalette.Dark : SpreadsheetPalette.Light;
-        var text = ReadToken("TextFillColorPrimaryBrush", fallback.Text);
-        var accent = ReadToken("AccentFillColorDefaultBrush", fallback.Accent);
+        var fb = DefaultPalette;
+
+        if (_highContrast)
+        {
+            // System color pairs: window/window text for content, highlight/highlight text for selection.
+            // Opaque fills and 1:1 borders instead of translucent tints.
+            var paper = ReadToken("SystemColorWindowColorBrush", ReadToken("SolidBackgroundFillColorTertiaryBrush", fb.Paper));
+            var text = ReadToken("SystemColorWindowTextColorBrush", ReadToken("TextFillColorPrimaryBrush", fb.Text));
+            var highlight = ReadToken("SystemColorHighlightColorBrush", ReadToken("AccentFillColorDefaultBrush", fb.Accent));
+            var highlightText = ReadToken("SystemColorHighlightTextColorBrush", paper);
+
+            return new SpreadsheetPalette(
+                Paper: paper,
+                Grid: text,
+                Header: paper,
+                HeaderText: text,
+                HeaderSelected: highlight,
+                Text: text,
+                Accent: text,
+                SelectionFill: highlight,
+                SelectedText: highlightText,
+                OpaqueSelection: true,
+                FocusOuter: text,
+                FocusInner: paper,
+                FrameBorder: text);
+        }
+
+        var primary = ReadToken("TextFillColorPrimaryBrush", fb.Text);
+        var accent = ReadToken("AccentFillColorDefaultBrush", fb.Accent);
 
         return new SpreadsheetPalette(
-            Paper: ReadToken("SolidBackgroundFillColorTertiaryBrush", fallback.Paper),
-            Grid: WithAlpha(text, 36),
-            Header: ReadToken("SolidBackgroundFillColorSecondaryBrush", fallback.Header),
-            HeaderText: ReadToken("TextFillColorSecondaryBrush", fallback.HeaderText),
+            Paper: ReadToken("SolidBackgroundFillColorTertiaryBrush", fb.Paper),
+            Grid: WithAlpha(primary, 36),
+            Header: ReadToken("SolidBackgroundFillColorSecondaryBrush", fb.Header),
+            HeaderText: ReadToken("TextFillColorSecondaryBrush", fb.HeaderText),
             HeaderSelected: WithAlpha(accent, 70),
-            Text: text,
+            Text: primary,
             Accent: accent,
-            SelectionFill: WithAlpha(accent, 40));
+            SelectionFill: WithAlpha(accent, 40),
+            FocusOuter: ReadToken("FocusStrokeColorOuterBrush", fb.FocusOuter!.Value),
+            FocusInner: ReadToken("FocusStrokeColorInnerBrush", fb.FocusInner!.Value),
+            FrameBorder: ReadToken("CardStrokeColorDefaultBrush", fb.FrameBorder!.Value));
     }
 
     private Color ReadToken(string key, Color fallback) =>
@@ -552,18 +798,68 @@ public sealed class SpreadsheetView : UserControl
 
     private static Color WithAlpha(Color c, byte alpha) => Color.FromArgb(alpha, c.R, c.G, c.B);
 
+    /// <summary>Corner radius: the control's own <c>CornerRadius</c> if set, otherwise the theme's ControlCornerRadius.</summary>
+    private void ApplyFrame()
+    {
+        bool explicitRadius = ReadLocalValue(CornerRadiusProperty) != DependencyProperty.UnsetValue;
+        _frame.CornerRadius = explicitRadius ? CornerRadius : _themeCornerRadius;
+        UpdateRoundedClip();
+    }
+
+    /// <summary>Border does not clip its child to rounded corners, so clip the frame's visual explicitly.</summary>
+    private void UpdateRoundedClip()
+    {
+        double w = _frame.ActualWidth, h = _frame.ActualHeight, r = _frame.CornerRadius.TopLeft;
+        var visual = ElementCompositionPreview.GetElementVisual(_frame);
+        if (w <= 0 || h <= 0 || r <= 0)
+        {
+            visual.Clip = null;
+            return;
+        }
+
+        var compositor = visual.Compositor;
+        var geometry = compositor.CreateRoundedRectangleGeometry();
+        geometry.Size = new Vector2((float)w, (float)h);
+        geometry.CornerRadius = new Vector2((float)r, (float)r);
+        visual.Clip = compositor.CreateGeometricClip(geometry);
+    }
+
     // =====================================================================
-    //  Drawing helpers
+    //  Drawing
     // =====================================================================
 
-    private static CanvasTextFormat MakeFormat(CanvasHorizontalAlignment h) => new()
+    private void RebuildFormats()
+    {
+        float size = (float)(BaseFontSize * _scale);
+        _fmtLeft?.Dispose();
+        _fmtRight?.Dispose();
+        _fmtCenter?.Dispose();
+        _fmtHeader?.Dispose();
+        _fmtHeaderSelected?.Dispose();
+
+        _fmtLeft = MakeFormat(CanvasHorizontalAlignment.Left, size, semibold: false);
+        _fmtRight = MakeFormat(CanvasHorizontalAlignment.Right, size, semibold: false);
+        _fmtCenter = MakeFormat(CanvasHorizontalAlignment.Center, size, semibold: false);
+        _fmtHeader = MakeFormat(CanvasHorizontalAlignment.Center, size, semibold: false);
+        _fmtHeaderSelected = MakeFormat(CanvasHorizontalAlignment.Center, size, semibold: true); // Fluent: semibold for emphasis
+    }
+
+    private static CanvasTextFormat MakeFormat(CanvasHorizontalAlignment h, float size, bool semibold) => new()
     {
         FontFamily = "Segoe UI Variable Text", // Windows 11 system font; falls back to Segoe UI on Windows 10
-        FontSize = 14,
+        FontSize = size,
+        FontWeight = semibold ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
         HorizontalAlignment = h,
         VerticalAlignment = CanvasVerticalAlignment.Center,
-        WordWrapping = CanvasWordWrapping.NoWrap,
+        WordWrapping = CanvasWordWrapping.NoWrap, // long text is clipped to its cell, not ellipsized
     };
+
+    private bool ShowFocusRing => FocusState != FocusState.Unfocused && _keyboardMode && !_editing;
+
+    private bool IsMultiCellSelection => _sel.Row1 != _sel.Row2 || _sel.Col1 != _sel.Col2;
+
+    private static Rect Inflate(Rect r, double d) =>
+        new(r.X - d, r.Y - d, Math.Max(0, r.Width + 2 * d), Math.Max(0, r.Height + 2 * d));
 
     private void OnDraw(CanvasControl sender, CanvasDrawEventArgs args)
     {
@@ -571,19 +867,23 @@ public sealed class SpreadsheetView : UserControl
         double w = sender.ActualWidth, h = sender.ActualHeight;
         ds.Clear(PaperColor);
 
+        double rowH = RowHeight;
+        double gx0 = RowHeaderWidth, gy0 = ColumnHeaderHeight;
         var ws = ActiveSheet;
-        if (ws == null || w <= RowHeaderWidth || h <= ColumnHeaderHeight) return;
+        if (ws == null || w <= gx0 || h <= gy0) return;
 
         double vx = _hBar.Value, vy = _vBar.Value;
-        double gx0 = RowHeaderWidth, gy0 = ColumnHeaderHeight;
 
-        int r0 = (int)Math.Floor(vy / RowHeight);
-        int r1 = Math.Min(Worksheet.MaxRows - 1, (int)Math.Floor((vy + h - gy0) / RowHeight));
+        int r0 = (int)Math.Floor(vy / rowH);
+        int r1 = Math.Min(Worksheet.MaxRows - 1, (int)Math.Floor((vy + h - gy0) / rowH));
         int c0 = ColumnAt(vx);
         int c1 = ColumnAt(vx + w - gx0);
 
         double X(int c) => gx0 + _colX[c] - vx;
-        double Y(int r) => gy0 + r * RowHeight - vy;
+        double Y(int r) => gy0 + r * rowH - vy;
+
+        bool multi = IsMultiCellSelection;
+        bool opaque = _palette.OpaqueSelection;
 
         // ---- Cell area ----
         using (ds.CreateLayer(1f, new Rect(gx0, gy0, w - gx0, h - gy0)))
@@ -597,6 +897,31 @@ public sealed class SpreadsheetView : UserControl
             {
                 float y = (float)Math.Round(Y(r)) + 0.5f;
                 ds.DrawLine((float)gx0, y, (float)w, y, GridColor, 1f);
+            }
+
+            // Selection rectangle, clamped just outside the viewport so whole-row/column selections stay
+            // cheap to draw; the clip layer hides the overshoot.
+            bool hasSel;
+            Rect selRect = default;
+            {
+                int sr1 = Math.Max(_sel.Row1, r0), sr2 = Math.Min(_sel.Row2, r1 + 1);
+                int sc1 = Math.Max(_sel.Col1, c0), sc2 = Math.Min(_sel.Col2, c1 + 1);
+                hasSel = sr1 <= sr2 && sc1 <= sc2;
+                if (hasSel)
+                {
+                    double left = Math.Max(X(_sel.Col1), gx0 - 4), top = Math.Max(Y(_sel.Row1), gy0 - 4);
+                    double right = Math.Min(X(_sel.Col2 + 1), w + 4), bottom = Math.Min(Y(_sel.Row2 + 1), h + 4);
+                    selRect = new Rect(left, top, right - left, bottom - top);
+                }
+            }
+
+            var active = new Rect(X(_activeCol), Y(_activeRow), _colX[_activeCol + 1] - _colX[_activeCol], rowH);
+
+            // Fill first, so text is drawn crisp on top. The active cell stays "paper" like Excel.
+            if (hasSel && multi)
+            {
+                ds.FillRectangle(selRect, SelectionFill);
+                ds.FillRectangle(active, PaperColor);
             }
 
             for (int r = r0; r <= r1; r++)
@@ -621,42 +946,29 @@ public sealed class SpreadsheetView : UserControl
                         _ => _fmtLeft,
                     };
 
+                    // On an opaque (high contrast) selection, selected text must use the highlight-text color.
+                    var color = opaque && multi && _sel.Contains(r, c) && !(r == _activeRow && c == _activeCol)
+                        ? SelectedTextColor
+                        : TextColor;
+
                     // One clip layer per non-empty cell keeps long text inside its cell.
-                    using (ds.CreateLayer(1f, new Rect(x, y, cw, RowHeight)))
-                        ds.DrawText(text, new Rect(x + 3, y, Math.Max(0, cw - 6), RowHeight), TextColor, fmt);
+                    using (ds.CreateLayer(1f, new Rect(x, y, cw, rowH)))
+                        ds.DrawText(text, new Rect(x + 3, y, Math.Max(0, cw - 6), rowH), color, fmt);
                 }
             }
 
-            // ---- Selection ----
-            int sr1 = Math.Max(_sel.Row1, r0), sr2 = Math.Min(_sel.Row2, r1 + 1);
-            int sc1 = Math.Max(_sel.Col1, c0), sc2 = Math.Min(_sel.Col2, c1 + 1);
-            if (sr1 <= sr2 && sc1 <= sc2)
+            if (hasSel)
             {
-                // Clamp just outside the viewport so whole-row/column selections stay cheap to draw;
-                // the clip layer hides the overshoot.
-                double left = Math.Max(X(_sel.Col1), gx0 - 4), top = Math.Max(Y(_sel.Row1), gy0 - 4);
-                double right = Math.Min(X(_sel.Col2 + 1), w + 4), bottom = Math.Min(Y(_sel.Row2 + 1), h + 4);
-                var rect = new Rect(left, top, right - left, bottom - top);
+                ds.DrawRectangle(selRect, AccentColor, 2f);
+                if (multi) ds.DrawRectangle(active, AccentColor, 2f);
+            }
 
-                ds.FillRectangle(rect, SelectionFill);
-                ds.DrawRectangle(rect, AccentColor, 2f);
-
-                // Active cell stays "white" so it reads as the edit target.
-                var active = new Rect(X(_activeCol), Y(_activeRow), _colX[_activeCol + 1] - _colX[_activeCol], RowHeight);
-                if (_sel.RowCount * _sel.ColumnCount > 1)
-                {
-                    ds.FillRectangle(active, PaperColor);
-                    var ac = ws.GetCell(_activeRow, _activeCol);
-                    if (ac != null)
-                    {
-                        string t = CellText(ac, edit: false);
-                        var fmt = ac.Value.Type == CellType.Number ? _fmtRight
-                            : ac.Value.Type is CellType.Boolean or CellType.Error ? _fmtCenter : _fmtLeft;
-                        using (ds.CreateLayer(1f, active))
-                            ds.DrawText(t, new Rect(active.X + 3, active.Y, Math.Max(0, active.Width - 6), RowHeight), TextColor, fmt);
-                    }
-                    ds.DrawRectangle(active, AccentColor, 2f);
-                }
+            // Fluent keyboard focus visual: 2 epx outer ring plus 1 epx inner ring, drawn inside the cell
+            // so it is never clipped at the grid edge. Only after keyboard input, like system controls.
+            if (ShowFocusRing)
+            {
+                ds.DrawRectangle(active, FocusOuterColor, 2f);
+                ds.DrawRectangle(Inflate(active, -1.5), FocusInnerColor, 1f);
             }
         }
 
@@ -670,10 +982,13 @@ public sealed class SpreadsheetView : UserControl
                 if (cw <= 0) continue;
                 double x = X(c);
                 var rect = new Rect(x, 0, cw, gy0);
-                if (c >= _sel.Col1 && c <= _sel.Col2) ds.FillRectangle(rect, HeaderSelectedColor);
+                bool selected = c >= _sel.Col1 && c <= _sel.Col2;
+                if (selected) ds.FillRectangle(rect, HeaderSelectedColor);
                 float line = (float)Math.Round(x + cw) - 0.5f;
                 ds.DrawLine(line, 0, line, (float)gy0, GridColor, 1f);
-                ds.DrawText(CellAddress.ColumnName(c), rect, HeaderTextColor, _fmtCenter);
+                ds.DrawText(CellAddress.ColumnName(c), rect,
+                    selected ? (opaque ? SelectedTextColor : TextColor) : HeaderTextColor,
+                    selected ? _fmtHeaderSelected : _fmtHeader);
             }
             ds.DrawLine((float)gx0, (float)gy0 - 0.5f, (float)w, (float)gy0 - 0.5f, GridColor, 1f);
         }
@@ -685,11 +1000,14 @@ public sealed class SpreadsheetView : UserControl
             for (int r = r0; r <= r1; r++)
             {
                 double y = Y(r);
-                var rect = new Rect(0, y, gx0, RowHeight);
-                if (r >= _sel.Row1 && r <= _sel.Row2) ds.FillRectangle(rect, HeaderSelectedColor);
-                float line = (float)Math.Round(y + RowHeight) - 0.5f;
+                var rect = new Rect(0, y, gx0, rowH);
+                bool selected = r >= _sel.Row1 && r <= _sel.Row2;
+                if (selected) ds.FillRectangle(rect, HeaderSelectedColor);
+                float line = (float)Math.Round(y + rowH) - 0.5f;
                 ds.DrawLine(0, line, (float)gx0, line, GridColor, 1f);
-                ds.DrawText((r + 1).ToString(), rect, HeaderTextColor, _fmtCenter);
+                ds.DrawText((r + 1).ToString(), rect,
+                    selected ? (opaque ? SelectedTextColor : TextColor) : HeaderTextColor,
+                    selected ? _fmtHeaderSelected : _fmtHeader);
             }
             ds.DrawLine((float)gx0 - 0.5f, (float)gy0, (float)gx0 - 0.5f, (float)h, GridColor, 1f);
         }
@@ -721,11 +1039,13 @@ public sealed class SpreadsheetView : UserControl
     {
         if (ActiveSheet == null) return;
         CommitEdit(false);
+        _keyboardMode = false;
         Focus(FocusState.Pointer);
 
         var point = e.GetCurrentPoint(_canvas);
-        if (!point.Properties.IsLeftButtonPressed) return;
+        if (!point.Properties.IsLeftButtonPressed) return; // right-click opens the context menu instead
 
+        bool touch = e.Pointer.PointerDeviceType == PointerDeviceType.Touch;
         bool shift = e.KeyModifiers.HasFlag(VirtualKeyModifiers.Shift);
         var hit = HitTest(point.Position);
 
@@ -733,8 +1053,11 @@ public sealed class SpreadsheetView : UserControl
         {
             case Zone.Cell:
                 Move(hit.Row, hit.Col, shift);
-                _dragging = true;
-                _canvas.CapturePointer(e.Pointer);
+                if (!touch) // touch drags pan the grid instead of extending the selection
+                {
+                    _dragging = true;
+                    _canvas.CapturePointer(e.Pointer);
+                }
                 break;
 
             case Zone.ColumnHeader:
@@ -758,7 +1081,9 @@ public sealed class SpreadsheetView : UserControl
                 SelectAll();
                 break;
         }
-        e.Handled = true;
+
+        // Leave touch unhandled so the manipulation (pan) recognizer still sees the contact.
+        e.Handled = !touch;
     }
 
     private void OnPointerMoved(object sender, PointerRoutedEventArgs e)
@@ -787,10 +1112,102 @@ public sealed class SpreadsheetView : UserControl
         e.Handled = true;
     }
 
+    private void OnManipulationDelta(object sender, ManipulationDeltaRoutedEventArgs e)
+    {
+        _hBar.Value = Math.Clamp(_hBar.Value - e.Delta.Translation.X, 0, _hBar.Maximum);
+        _vBar.Value = Math.Clamp(_vBar.Value - e.Delta.Translation.Y, 0, _vBar.Maximum);
+        e.Handled = true;
+    }
+
     private void OnScroll(object sender, RangeBaseValueChangedEventArgs e)
     {
         if (_editing) PositionEditor();
         _canvas.Invalidate();
+    }
+
+    // =====================================================================
+    //  Context menu (right-click, touch long-press, Menu key, Shift+F10)
+    // =====================================================================
+
+    private MenuFlyout BuildContextMenu()
+    {
+        var menu = new MenuFlyout();
+
+        _miCut = CreateMenuItem("Cut", "", "Ctrl+X", () => Cut());
+        _miCopy = CreateMenuItem("Copy", "", "Ctrl+C", () => Copy());
+        _miPaste = CreateMenuItem("Paste", "", "Ctrl+V", () => _ = PasteAsync());
+        _miClear = CreateMenuItem("Clear contents", "", "Del", () => ClearSelection());
+        _miSelectAll = CreateMenuItem("Select all", "", "Ctrl+A", () => SelectAll());
+        _miUndo = CreateMenuItem("Undo", "", "Ctrl+Z", () => Undo());
+        _miRedo = CreateMenuItem("Redo", "", "Ctrl+Y", () => Redo());
+
+        menu.Items.Add(_miCut);
+        menu.Items.Add(_miCopy);
+        menu.Items.Add(_miPaste);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(_miClear);
+        menu.Items.Add(_miSelectAll);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(_miUndo);
+        menu.Items.Add(_miRedo);
+
+        menu.Opening += (_, _) => UpdateMenuState();
+        return menu;
+    }
+
+    private static MenuFlyoutItem CreateMenuItem(string text, string glyph, string shortcut, Action action)
+    {
+        var item = new MenuFlyoutItem
+        {
+            Text = text,
+            Icon = new FontIcon { Glyph = glyph }, // Segoe Fluent Icons
+            KeyboardAcceleratorTextOverride = shortcut, // shown only; the grid handles the keys itself
+        };
+        item.Click += (_, _) => action();
+        return item;
+    }
+
+    private void UpdateMenuState()
+    {
+        bool hasSheet = ActiveSheet != null;
+        bool canEdit = hasSheet && !IsReadOnly;
+
+        _miCut.IsEnabled = canEdit;
+        _miCopy.IsEnabled = hasSheet;
+        _miPaste.IsEnabled = canEdit && ClipboardHasText();
+        _miClear.IsEnabled = canEdit;
+        _miSelectAll.IsEnabled = hasSheet;
+        _miUndo.IsEnabled = canEdit && (_workbook?.History.CanUndo ?? false);
+        _miRedo.IsEnabled = canEdit && (_workbook?.History.CanRedo ?? false);
+    }
+
+    private static bool ClipboardHasText()
+    {
+        try { return Clipboard.GetContent().Contains(StandardDataFormats.Text); }
+        catch { return true; }
+    }
+
+    private void OnContextRequested(UIElement sender, ContextRequestedEventArgs e)
+    {
+        if (ActiveSheet == null)
+        {
+            e.Handled = true;
+            return;
+        }
+
+        // Like Excel: right-clicking outside the selection moves the selection to that cell first.
+        if (e.TryGetPosition(_canvas, out var p))
+        {
+            var hit = HitTest(p);
+            if (hit.Zone == Zone.Cell && !_sel.Contains(hit.Row, hit.Col)) Move(hit.Row, hit.Col, false);
+        }
+    }
+
+    private void ShowContextMenuAtActiveCell()
+    {
+        double x = RowHeaderWidth + _colX[_activeCol] - _hBar.Value;
+        double y = ColumnHeaderHeight + (_activeRow + 1) * RowHeight - _vBar.Value;
+        _menu.ShowAt(_canvas, new FlyoutShowOptions { Position = new Point(Math.Max(x, 0), Math.Max(y, 0)) });
     }
 
     // =====================================================================
@@ -804,6 +1221,12 @@ public sealed class SpreadsheetView : UserControl
     {
         var ws = ActiveSheet;
         if (_editing || ws == null) return;
+
+        if (!_keyboardMode)
+        {
+            _keyboardMode = true;
+            _canvas.Invalidate();
+        }
 
         bool ctrl = IsDown(VirtualKey.Control), shift = IsDown(VirtualKey.Shift);
         int pr = shift ? _cursorRow : _activeRow;
@@ -819,7 +1242,14 @@ public sealed class SpreadsheetView : UserControl
             case VirtualKey.Right: Move(pr, pc + 1, shift); break;
             case VirtualKey.PageUp: Move(pr - page, pc, shift); break;
             case VirtualKey.PageDown: Move(pr + page, pc, shift); break;
+
+            // Tab moves between cells (spreadsheet convention); Ctrl+Tab is the way out, so keyboard
+            // users are never trapped in the grid.
+            case VirtualKey.Tab when ctrl:
+                FocusManager.TryMoveFocus(shift ? FocusNavigationDirection.Previous : FocusNavigationDirection.Next);
+                break;
             case VirtualKey.Tab: Move(_activeRow, _activeCol + (shift ? -1 : 1), false); break;
+
             case VirtualKey.Enter: Move(_activeRow + (shift ? -1 : 1), _activeCol, false); break;
             case VirtualKey.Home:
                 if (ctrl) Move(0, 0, shift); else Move(pr, 0, shift);
@@ -830,6 +1260,8 @@ public sealed class SpreadsheetView : UserControl
                 break;
             case VirtualKey.F2: BeginEdit(null); break;
             case VirtualKey.Delete: ClearSelection(); break;
+            case VirtualKey.Application: ShowContextMenuAtActiveCell(); break;
+            case VirtualKey.F10 when shift: ShowContextMenuAtActiveCell(); break;
             case VirtualKey.A when ctrl: SelectAll(); break;
             case VirtualKey.C when ctrl: Copy(); break;
             case VirtualKey.X when ctrl: Cut(); break;
@@ -873,7 +1305,11 @@ public sealed class SpreadsheetView : UserControl
         RaiseSelectionChanged();
     }
 
-    private void RaiseSelectionChanged() => SelectionChanged?.Invoke(this, EventArgs.Empty);
+    private void RaiseSelectionChanged()
+    {
+        SelectionChanged?.Invoke(this, EventArgs.Empty);
+        NotifyAutomation();
+    }
 
     // =====================================================================
     //  Editing
@@ -896,6 +1332,7 @@ public sealed class SpreadsheetView : UserControl
         _editor.UpdateLayout();
         _editor.Focus(FocusState.Programmatic);
         _editor.Select(_editor.Text.Length, 0);
+        _canvas.Invalidate(); // hides the focus ring
     }
 
     private void PositionEditor()
@@ -921,6 +1358,7 @@ public sealed class SpreadsheetView : UserControl
             _workbook.History.Apply(ws, new[] { (_editRow, _editCol, ParseInput(text)) });
 
         if (refocus) Focus(FocusState.Programmatic);
+        _canvas.Invalidate();
     }
 
     private void CancelEdit()
@@ -929,6 +1367,7 @@ public sealed class SpreadsheetView : UserControl
         _editing = false;
         _editor.Visibility = Visibility.Collapsed;
         Focus(FocusState.Programmatic);
+        _canvas.Invalidate();
     }
 
     private void OnEditorKeyDown(object sender, KeyRoutedEventArgs e)

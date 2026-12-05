@@ -1,7 +1,9 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
+using XlsxGrid.WinUI;
 
 namespace XlsxGrid.SampleApp;
 
@@ -12,36 +14,34 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        ExtendsContentIntoTitleBar = false;
+
+        // Windows 11 material: Mica behind the window, the spreadsheet draws its own themed surface.
+        SystemBackdrop = new MicaBackdrop();
 
         Sheet.SelectionChanged += (_, _) => UpdateStatus();
         Sheet.ActiveSheetChanged += (_, _) => UpdateStatus();
         Sheet.ContentChanged += (_, _) => UpdateStatus();
 
-        // Hooked here (not in XAML) so nothing fires while the toolbar is still being created.
-        ThemeBox.SelectionChanged += (_, _) => ApplyTheme();
-        GridOnlyBox.Click += (_, _) => ApplyTheme();
-
         LoadSampleWorkbook();
     }
 
     /// <summary>
-    /// "System" follows Windows/app theme. Light/Dark are applied either to the whole window or, with
-    /// "Grid only", just to the SpreadsheetView through its RequestedTheme.
+    /// "Use system setting" follows Windows/app theme. Light/Dark are applied either to the whole window or,
+    /// with "Apply theme to grid only", just to the SpreadsheetView through its RequestedTheme.
     /// </summary>
-    private void ApplyTheme()
+    private void OnThemeChanged(object sender, RoutedEventArgs e)
     {
-        var theme = ThemeBox.SelectedIndex switch
-        {
-            1 => ElementTheme.Light,
-            2 => ElementTheme.Dark,
-            _ => ElementTheme.Default,
-        };
-        bool gridOnly = GridOnlyBox.IsChecked == true;
+        var theme = ThemeLightItem.IsChecked ? ElementTheme.Light
+            : ThemeDarkItem.IsChecked ? ElementTheme.Dark
+            : ElementTheme.Default;
+        bool gridOnly = GridOnlyItem.IsChecked;
 
         Root.RequestedTheme = gridOnly ? ElementTheme.Default : theme;
         Sheet.RequestedTheme = gridOnly ? theme : ElementTheme.Default;
     }
+
+    private void OnDensityChanged(object sender, RoutedEventArgs e) =>
+        Sheet.Density = ComfortableItem.IsChecked ? SpreadsheetDensity.Standard : SpreadsheetDensity.Compact;
 
     // ---- Toolbar handlers ----
 

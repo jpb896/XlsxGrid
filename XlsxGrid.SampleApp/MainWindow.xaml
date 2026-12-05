@@ -4,33 +4,80 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:xg="using:XlsxGrid.WinUI">
 
-    <Grid x:Name="Root" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+    <!-- No background on the root: the window's Mica backdrop shows through, and the spreadsheet
+         draws its own themed surface. -->
+    <Grid x:Name="Root">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="8" Padding="8">
-            <Button Content="New" Click="OnNew" />
-            <Button Content="Open..." Click="OnOpen" />
-            <Button Content="Save as..." Click="OnSaveAs" />
-            <Button Content="Load sample" Click="OnLoadSample" />
-            <Button Content="Undo" Click="OnUndo" />
-            <Button Content="Redo" Click="OnRedo" />
-            <ToggleButton x:Name="ReadOnlyToggle" Content="Read only" Click="OnReadOnlyToggled" />
-            <TextBox x:Name="AddressBox" Width="90" IsReadOnly="True" VerticalAlignment="Center" />
-            <ComboBox x:Name="ThemeBox" PlaceholderText="Theme" SelectedIndex="0" Width="130" VerticalAlignment="Center">
-                <ComboBoxItem Content="Theme: System" />
-                <ComboBoxItem Content="Theme: Light" />
-                <ComboBoxItem Content="Theme: Dark" />
-            </ComboBox>
-            <CheckBox x:Name="GridOnlyBox" Content="Grid only" MinWidth="0" VerticalAlignment="Center"
-                      ToolTipService.ToolTip="Apply the theme to the spreadsheet control only (sets its RequestedTheme)" />
-        </StackPanel>
+        <CommandBar Grid.Row="0" Background="Transparent" DefaultLabelPosition="Right" IsOpen="False">
+            <CommandBar.Content>
+                <TextBox x:Name="AddressBox" Width="96" Margin="12,0,0,0" VerticalAlignment="Center"
+                         IsReadOnly="True" PlaceholderText="Cell"
+                         AutomationProperties.Name="Active cell" />
+            </CommandBar.Content>
 
-        <xg:SpreadsheetView x:Name="Sheet" Grid.Row="1" />
+            <AppBarButton Label="New" Icon="Add" Click="OnNew">
+                <AppBarButton.KeyboardAccelerators>
+                    <KeyboardAccelerator Modifiers="Control" Key="N" />
+                </AppBarButton.KeyboardAccelerators>
+            </AppBarButton>
+            <AppBarButton Label="Open" Icon="OpenFile" Click="OnOpen">
+                <AppBarButton.KeyboardAccelerators>
+                    <KeyboardAccelerator Modifiers="Control" Key="O" />
+                </AppBarButton.KeyboardAccelerators>
+            </AppBarButton>
+            <AppBarButton Label="Save as" Click="OnSaveAs">
+                <AppBarButton.Icon>
+                    <FontIcon Glyph="&#xE792;" />
+                </AppBarButton.Icon>
+                <AppBarButton.KeyboardAccelerators>
+                    <KeyboardAccelerator Modifiers="Control,Shift" Key="S" />
+                </AppBarButton.KeyboardAccelerators>
+            </AppBarButton>
+            <AppBarButton Label="Load sample" Click="OnLoadSample">
+                <AppBarButton.Icon>
+                    <FontIcon Glyph="&#xE8A5;" />
+                </AppBarButton.Icon>
+            </AppBarButton>
 
-        <TextBlock x:Name="StatusText" Grid.Row="2" Margin="8,4" Opacity="0.7" />
+            <AppBarSeparator />
+
+            <!-- Undo and Redo have no accelerators here: the spreadsheet handles Ctrl+Z / Ctrl+Y itself. -->
+            <AppBarButton Label="Undo" Icon="Undo" Click="OnUndo" />
+            <AppBarButton Label="Redo" Icon="Redo" Click="OnRedo" />
+            <AppBarToggleButton x:Name="ReadOnlyToggle" Label="Read only" Click="OnReadOnlyToggled">
+                <AppBarToggleButton.Icon>
+                    <FontIcon Glyph="&#xE72E;" />
+                </AppBarToggleButton.Icon>
+            </AppBarToggleButton>
+
+            <AppBarSeparator />
+
+            <AppBarButton Label="View">
+                <AppBarButton.Icon>
+                    <FontIcon Glyph="&#xE790;" />
+                </AppBarButton.Icon>
+                <AppBarButton.Flyout>
+                    <MenuFlyout>
+                        <RadioMenuFlyoutItem x:Name="ThemeSystemItem" Text="Use system setting" GroupName="Theme" IsChecked="True" Click="OnThemeChanged" />
+                        <RadioMenuFlyoutItem x:Name="ThemeLightItem" Text="Light" GroupName="Theme" Click="OnThemeChanged" />
+                        <RadioMenuFlyoutItem x:Name="ThemeDarkItem" Text="Dark" GroupName="Theme" Click="OnThemeChanged" />
+                        <MenuFlyoutSeparator />
+                        <ToggleMenuFlyoutItem x:Name="GridOnlyItem" Text="Apply theme to grid only" Click="OnThemeChanged" />
+                        <MenuFlyoutSeparator />
+                        <ToggleMenuFlyoutItem x:Name="ComfortableItem" Text="Comfortable row height" Click="OnDensityChanged" />
+                    </MenuFlyout>
+                </AppBarButton.Flyout>
+            </AppBarButton>
+        </CommandBar>
+
+        <xg:SpreadsheetView x:Name="Sheet" Grid.Row="1" Margin="12,0,12,0" />
+
+        <TextBlock x:Name="StatusText" Grid.Row="2" Margin="16,8" Style="{StaticResource CaptionTextBlockStyle}"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
     </Grid>
 </Window>
